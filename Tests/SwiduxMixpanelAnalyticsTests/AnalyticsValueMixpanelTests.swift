@@ -45,7 +45,7 @@ struct AnalyticsValueMixpanelTests {
 
     @Test func arrayPreservesElementTypes() {
         let value = AnalyticsValue.array([.string("a"), .int(1), .bool(true)]).toMixpanelType()
-        let array = try? #require(value as? [MixpanelType])
+        let array = try? #require(value as? [any MixpanelType])
         #expect((array?[0] as? String) == "a")
         #expect((array?[1] as? Int) == 1)
         #expect((array?[2] as? Bool) == true)
@@ -56,7 +56,7 @@ struct AnalyticsValueMixpanelTests {
             "name": .string("widget"),
             "count": .int(7),
         ]).toMixpanelType()
-        let dict = try? #require(value as? [String: MixpanelType])
+        let dict = try? #require(value as? [String: any MixpanelType])
         #expect((dict?["name"] as? String) == "widget")
         #expect((dict?["count"] as? Int) == 7)
     }
@@ -66,10 +66,10 @@ struct AnalyticsValueMixpanelTests {
             "tags": .array([.string("a"), .string("b")]),
             "meta": .dict(["active": .bool(true)]),
         ])
-        let result = nested.toMixpanelType() as? [String: MixpanelType]
-        let tags = result?["tags"] as? [MixpanelType]
+        let result = nested.toMixpanelType() as? [String: any MixpanelType]
+        let tags = result?["tags"] as? [any MixpanelType]
         #expect((tags?[0] as? String) == "a")
-        let meta = result?["meta"] as? [String: MixpanelType]
+        let meta = result?["meta"] as? [String: any MixpanelType]
         #expect((meta?["active"] as? Bool) == true)
     }
 
@@ -125,11 +125,33 @@ struct AnalyticsValueMixpanelTests {
             "list": .array([.null, .int(1), .double(.infinity)]),
             "gone": .null,
         ]).toMixpanelType()
-        let dict = value as? [String: MixpanelType]
+        let dict = value as? [String: any MixpanelType]
         #expect(dict?.keys.sorted() == ["list"])
-        let list = dict?["list"] as? [MixpanelType]
+        let list = dict?["list"] as? [any MixpanelType]
         #expect(list?.count == 1)
         #expect((list?.first as? Int) == 1)
+    }
+
+    @Test(arguments: [Double.nan, .infinity, -.infinity])
+    func nonFiniteDatesMapToNullAndAreOmitted(interval: TimeInterval) {
+        let badDate = Date(timeIntervalSinceReferenceDate: interval)
+        #expect(AnalyticsValue.date(badDate).toMixpanelType() is NSNull)
+
+        let props: [String: AnalyticsValue] = [
+            "bad": .date(badDate),
+            "good": .date(Date(timeIntervalSince1970: 1_700_000_000)),
+            "past": .date(.distantPast),
+            "future": .date(.distantFuture),
+            "list": .array([.date(badDate), .int(2)]),
+            "nested": .dict(["bad": .date(badDate), "ok": .bool(true)]),
+        ]
+        let converted = props.toMixpanelProperties()
+        #expect(converted.keys.sorted() == ["future", "good", "list", "nested", "past"])
+        let list = converted["list"] as? [any MixpanelType]
+        #expect(list?.count == 1)
+        #expect((list?.first as? Int) == 2)
+        let nested = converted["nested"] as? [String: any MixpanelType]
+        #expect(nested?.keys.sorted() == ["ok"])
     }
 
     @Test func emptyDictionaryRoundTrips() {
@@ -142,9 +164,9 @@ struct AnalyticsValueMixpanelTests {
             .dict(["id": .int(1), "name": .string("a")]),
             .dict(["id": .int(2), "name": .string("b")]),
         ]).toMixpanelType()
-        let array = try? #require(value as? [MixpanelType])
-        let first = array?[0] as? [String: MixpanelType]
-        let second = array?[1] as? [String: MixpanelType]
+        let array = try? #require(value as? [any MixpanelType])
+        let first = array?[0] as? [String: any MixpanelType]
+        let second = array?[1] as? [String: any MixpanelType]
         #expect((first?["id"] as? Int) == 1)
         #expect((first?["name"] as? String) == "a")
         #expect((second?["id"] as? Int) == 2)
@@ -155,8 +177,8 @@ struct AnalyticsValueMixpanelTests {
         let value = AnalyticsValue.dict([
             "scores": .array([.int(10), .int(20), .int(30)])
         ]).toMixpanelType()
-        let dict = try? #require(value as? [String: MixpanelType])
-        let scores = dict?["scores"] as? [MixpanelType]
+        let dict = try? #require(value as? [String: any MixpanelType])
+        let scores = dict?["scores"] as? [any MixpanelType]
         #expect((scores?[0] as? Int) == 10)
         #expect((scores?[1] as? Int) == 20)
         #expect((scores?[2] as? Int) == 30)
@@ -171,9 +193,9 @@ struct AnalyticsValueMixpanelTests {
                 ])
             ])
         ]).toMixpanelType()
-        let level1 = (value as? [String: MixpanelType])?["level1"] as? [String: MixpanelType]
-        let level2 = level1?["level2"] as? [MixpanelType]
-        let level3 = level2?[0] as? [String: MixpanelType]
+        let level1 = (value as? [String: any MixpanelType])?["level1"] as? [String: any MixpanelType]
+        let level2 = level1?["level2"] as? [any MixpanelType]
+        let level3 = level2?[0] as? [String: any MixpanelType]
         #expect((level3?["level3"] as? String) == "deep")
     }
 }

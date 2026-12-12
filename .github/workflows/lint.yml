@@ -47,4 +47,4 @@ jobs:
         run: .persnicket-ci/bin/ci-lint-setup
 
       - name: Lint (strict)
-        run: xcrun swift-format lint --strict --parallel --recursive --configuration .swift-format Sources Tests
+        run: xcrun swift-format lint --strict --parallel --recursive --configuration .swift-format Sources Tests Package.swift

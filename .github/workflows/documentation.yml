@@ -4,20 +4,46 @@ on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - "**"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: pages-deploy
-  # `false` is deliberate: the last step force-pushes to gh-pages. Cancelling a
-  # deploy halfway can leave that branch inconsistent, which is worse than
-  # letting a superseded run finish.
-  cancel-in-progress: false
-
 jobs:
+  verify-documentation:
+    if: github.event_name == 'pull_request'
+    runs-on: macos-26
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Enable dev tooling
+        run: touch .dev-tooling
+
+      - name: Build Documentation
+        run: |
+          swift package --allow-writing-to-directory ./docs \
+            generate-documentation \
+            --target SwiduxMixpanelAnalytics \
+            --warnings-as-errors \
+            --disable-indexing \
+            --transform-for-static-hosting \
+            --hosting-base-path /SwiduxMixpanelAnalytics \
+            --output-path ./docs
+
   documentation:
+    if: github.event_name != 'pull_request'
     runs-on: macos-26
     # ~2x the observed p90 of 176s, with headroom for a cold DocC build.
     timeout-minutes: 20
@@ -25,6 +51,12 @@ jobs:
       # Scoped to this job rather than the workflow: only the gh-pages deploy
       # step below needs write.
       contents: write
+    concurrency:
+      group: pages-deploy
+      # `false` is deliberate: the last step force-pushes to gh-pages. Cancelling a
+      # deploy halfway can leave that branch inconsistent, which is worse than
+      # letting a superseded run finish.
+      cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,6 +76,7 @@ jobs:
           swift package --allow-writing-to-directory ./docs \
             generate-documentation \
             --target SwiduxMixpanelAnalytics \
+            --warnings-as-errors \
             --disable-indexing \
             --transform-for-static-hosting \
             --hosting-base-path /SwiduxMixpanelAnalytics \

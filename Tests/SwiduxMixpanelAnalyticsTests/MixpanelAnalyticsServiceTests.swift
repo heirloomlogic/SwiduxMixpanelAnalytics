@@ -14,10 +14,9 @@ import Testing
 /// resolves and the SDK is configured as asked. What reaches the wire is
 /// asserted in `MixpanelCapturePipelineTests`, whose interceptor these tests
 /// also send through, so nothing leaves the process.
-@Suite("MixpanelAnalyticsService", .timeLimit(.minutes(1)))
+@Suite("MixpanelAnalyticsService", .serialized, .timeLimit(.minutes(1)))
 struct MixpanelAnalyticsServiceTests {
-    private static let serverURL =
-        "https://\(MixpanelCapturePipelineTests.MixpanelCaptureURLProtocol.host)"
+    private static let serverURL = MixpanelCapturePipelineTests.MixpanelCaptureURLProtocol.serverURL
 
     /// Constructs a service via the public token init, with a unique
     /// `instanceName` per run so suites can run in parallel and never inherit
@@ -91,6 +90,10 @@ struct MixpanelAnalyticsServiceTests {
     @Test func loggingAndGeoAreSetAtInit() {
         _ = MixpanelCapturePipelineTests.MixpanelCaptureURLProtocol.registerOnce
         let name = "smoke-\(UUID().uuidString)"
+        defer {
+            // The SDK's logger is process-wide; switch it back off even on failure.
+            Mixpanel.getInstance(name: name)?.loggingEnabled = false
+        }
         _ = MixpanelAnalyticsService(
             token: "test-token",
             instanceName: name,
@@ -102,8 +105,6 @@ struct MixpanelAnalyticsServiceTests {
         let instance = Mixpanel.getInstance(name: name)
         #expect(instance?.loggingEnabled == true)
         #expect(instance?.useIPAddressForGeoLocation == false)
-        // The SDK's logger is process-wide; switch it back off.
-        instance?.loggingEnabled = false
     }
 
     /// The SDK consults `deviceIdProvider` only when no persisted identity
@@ -156,5 +157,17 @@ struct MixpanelAnalyticsServiceTests {
         let service = MixpanelAnalyticsService(instance: instance)
         await service.track(AnalyticsEvent("escape-hatch"))
         await service.flush()
+    }
+
+    @Test func validatesServerURLSchemeHostAndCredentials() {
+        #expect(MixpanelAnalyticsService.isValidServerURL("https://api-eu.mixpanel.com"))
+        #expect(MixpanelAnalyticsService.isValidServerURL("https://127.0.0.1:1"))
+        #expect(MixpanelAnalyticsService.isValidServerURL("HTTPS://proxy.example.com/mp"))
+
+        #expect(!MixpanelAnalyticsService.isValidServerURL("http://api.mixpanel.com"))
+        #expect(!MixpanelAnalyticsService.isValidServerURL("https://user:pass@api.mixpanel.com"))
+        #expect(!MixpanelAnalyticsService.isValidServerURL("https://user@api.mixpanel.com"))
+        #expect(!MixpanelAnalyticsService.isValidServerURL("not a url"))
+        #expect(!MixpanelAnalyticsService.isValidServerURL("https:///path"))
     }
 }

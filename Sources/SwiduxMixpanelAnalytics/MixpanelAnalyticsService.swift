@@ -5,6 +5,7 @@
 
 import Foundation
 public import Mixpanel
+import SQLite3
 public import SwiduxAnalytics
 import Synchronization
 import os
@@ -29,21 +30,19 @@ import os
 /// the opt-out flag on the caller's thread. The adapter papers over the gaps
 /// that leaves: consent changes take effect before their `async` call
 /// returns, `flush()` drains the whole queue, `reset()` keeps both queued
-/// events and the user's consent choice, and opting out deletes the queue
-/// instead of leaving it to be sent later.
+/// events and the user's consent choice, and opting out (as well as opting back
+/// in) deletes persisted SQLite queues so withdrawn data cannot ship later.
 ///
 /// The struct is `@unchecked Sendable`: `MixpanelInstance` serializes its
 /// tracking work on internal queues, and every copy of the service shares one
 /// SDK instance. The exceptions are `loggingEnabled` and
-/// `useIPAddressForGeoLocation`: the initializer writes them to SDK
-/// properties that are not synchronized, while the SDK's queues may still be
-/// running work for the instance. When the SDK is compiled for Debug,
-/// turning logging on reads the instance's super properties without the
-/// lock its tracking queue writes them under, and the work
-/// `Mixpanel.initialize` queues writes them when there are super properties
-/// or a default opt-out to apply. Flushes read the geolocation setting on
-/// the SDK's network queue, so a second service with the same name can
-/// write it during a flush.
+/// `useIPAddressForGeoLocation`: the initializer writes them (when they differ
+/// from the instance's current settings) to SDK properties that are not
+/// synchronized, while the SDK's queues may still be running work for the
+/// instance. To avoid the Debug super-property read inside Mixpanel's logger,
+/// init-time `superProperties` are registered after `loggingEnabled` is set.
+/// Flushes read the geolocation setting on the SDK's network queue, so a second
+/// service with the same name can write it during a flush.
 public struct MixpanelAnalyticsService: AnalyticsService, @unchecked Sendable {
     private let instance: MixpanelInstance
     /// Init-time super properties, re-registered whenever the SDK drops them
@@ -105,9 +104,11 @@ public struct MixpanelAnalyticsService: AnalyticsService, @unchecked Sendable {
     ///     re-applied after `reset()` and after opting back in. Defaults to
     ///     `nil`.
     ///   - serverURL: Override the Mixpanel API base URL (e.g. EU residency).
-    ///     Must be an absolute URL with a scheme and host: requests to
-    ///     anything else fail, and a string that is not a URL at all makes
-    ///     every flush wait out the SDK's 120 s timeout. Defaults to `nil`.
+    ///     Must be an absolute `https` URL with a host and no embedded
+    ///     credentials (`https://api-eu.mixpanel.com`). Invalid values fail an
+    ///     assertion in Debug builds and fall back to an inert loopback URL in
+    ///     Release builds so traffic never leaks or blocks on malformed hosts.
+    ///     Defaults to `nil`.
     ///   - useGzipCompression: Compress outbound requests with gzip. Defaults
     ///     to `true`, matching `MixpanelOptions`.
     ///   - excludeProperties: Property keys stripped from outgoing events and
@@ -138,23 +139,36 @@ public struct MixpanelAnalyticsService: AnalyticsService, @unchecked Sendable {
         useIPAddressForGeoLocation: Bool = true
     ) {
         assert(
-            serverURL.map { URL(string: $0)?.host?.isEmpty == false } ?? true,
-            "serverURL must be an absolute URL such as https://api-eu.mixpanel.com"
+            Self.normalizedID(token) != nil,
+            "Mixpanel project token must not be blank"
         )
+        let normalizedName = Self.normalizedID(instanceName)
+        let name = normalizedName ?? token
+        assert(
+            !Self.sanitizedDatabaseToken(name).isEmpty,
+            "Mixpanel instance name must contain at least one alphanumeric character"
+        )
+        let validatedServerURL = Self.validatedServerURL(serverURL)
+        #if !DEBUG
+        if loggingEnabled {
+            Self.logger.fault(
+                "MixpanelAnalyticsService initialized with loggingEnabled: true in a Release build"
+            )
+        }
+        #endif
         let superProperties = Self.nonEmptyProperties(superProperties)
-        let name = instanceName ?? token
         let consentPending =
             optOutTrackingByDefault && !Self.hasPersistedConsentChoice(instanceName: name)
         let initialized = Mixpanel.initialize(
             options: MixpanelOptions(
                 token: token,
                 flushInterval: flushInterval,
-                instanceName: instanceName,
+                instanceName: normalizedName,
                 trackAutomaticEvents: trackAutomaticEvents,
                 optOutTrackingByDefault: optOutTrackingByDefault,
                 useUniqueDistinctId: useUniqueDistinctId,
-                superProperties: superProperties,
-                serverURL: serverURL,
+                superProperties: nil,
+                serverURL: validatedServerURL,
                 useGzipCompression: useGzipCompression,
                 deviceIdProvider: deviceIdProvider,
                 excludeProperties: excludeProperties
@@ -164,14 +178,19 @@ public struct MixpanelAnalyticsService: AnalyticsService, @unchecked Sendable {
         // its lock, so a service built concurrently with another could get
         // the other project's instance. The by-name lookup is locked.
         let instance = Mixpanel.getInstance(name: name) ?? initialized
-        // The SDK has no options for these. Only values that differ from its
-        // defaults are written, so a service built with the defaults leaves an
-        // existing instance, and the process-wide logger, as they are.
-        if loggingEnabled {
+        // The SDK has no options for these. Only values that differ from the
+        // instance's current state are written, leaving existing instances and
+        // the process-wide logger untouched unless requested. Registering
+        // super properties afterwards keeps them off the initialization path
+        // until logging is configured.
+        if loggingEnabled, !instance.loggingEnabled {
             instance.loggingEnabled = true
         }
-        if !useIPAddressForGeoLocation {
+        if !useIPAddressForGeoLocation, instance.useIPAddressForGeoLocation {
             instance.useIPAddressForGeoLocation = false
+        }
+        if let superProperties, !consentPending, !instance.hasOptedOutTracking() {
+            instance.registerSuperProperties(superProperties)
         }
         let session = Session(awaitingDefaultOptOut: consentPending)
         self.instance = instance
@@ -187,13 +206,24 @@ public struct MixpanelAnalyticsService: AnalyticsService, @unchecked Sendable {
     /// (for example, to use `ProxyServerConfig`). Most apps should prefer the
     /// token-based initializer above and never `import Mixpanel`.
     ///
-    /// Super properties registered on `instance` directly are the app's to
-    /// manage: they are not re-applied after `reset()` or opt-in.
+    /// Inspects `instance.getOptions()` for `superProperties` and
+    /// `optOutTrackingByDefault`, so ``reset()``, opt-in, and ``isOptedOut``
+    /// mirror the token-based initializer. Super properties added directly to
+    /// `instance` afterwards via `registerSuperProperties(_:)` are the app's
+    /// to manage and are not re-applied after `reset()` or opt-in.
     public init(instance: MixpanelInstance) {
+        let options = instance.getOptions()
+        let consentPending =
+            options.optOutTrackingByDefault
+            && !Self.hasPersistedConsentChoice(instanceName: instance.name)
+        let session = Session(awaitingDefaultOptOut: consentPending)
         self.instance = instance
-        self.superProperties = nil
-        self.session = Session(awaitingDefaultOptOut: false)
-        self.defaultOptOut = nil
+        self.superProperties = options.superProperties.flatMap { $0.isEmpty ? nil : $0 }
+        self.session = session
+        self.defaultOptOut =
+            consentPending
+            ? Self.awaitDefaultOptOut(of: UncheckedInstance(instance), session: session)
+            : nil
     }
 
     // MARK: - AnalyticsService
@@ -221,23 +251,17 @@ public struct MixpanelAnalyticsService: AnalyticsService, @unchecked Sendable {
     /// in `excludeProperties`. A call whose properties are empty or all null
     /// sends no `$set`.
     ///
-    /// Empty `userID`s are dropped entirely: the SDK rejects blank distinct
-    /// IDs, and forwarding the people update anyway would attribute it to the
-    /// previous identity. Calls made while opted out are dropped too.
-    ///
-    /// When the user changes, everything queued for the previous user is sent
-    /// first, and this waits for it — the SDK attributes queued People updates
-    /// to whoever is identified when they are sent, not when they were made.
+    /// Blank or whitespace-only `userID`s are dropped entirely: the SDK
+    /// rejects blank distinct IDs, and forwarding the people update anyway
+    /// would attribute it to the previous identity. Calls made while opted out
+    /// are dropped too.
     public func identify(userID: String, properties: [String: AnalyticsValue]) async {
-        guard !userID.isEmpty else { return }
+        guard let userID = Self.normalizedID(userID) else { return }
         await defaultOptOut?.value
         guard !instance.hasOptedOutTracking() else { return }
-        if session.identify(userID) {
-            // Must complete first: the SDK deletes sent rows only once the
-            // network replies, so a flush still in flight would let the next
-            // one send them again — re-stamped with the new user's ID.
-            await flush()
-        }
+        // Mixpanel >= 6.8.0 stamps `$distinct_id` on queued People updates when
+        // they are enqueued on its serial tracking queue, so changing users no
+        // longer requires flushing ahead of `identify`.
         await withCheckedContinuation { continuation in
             instance.identify(distinctId: userID) { continuation.resume() }
         }
@@ -254,21 +278,23 @@ public struct MixpanelAnalyticsService: AnalyticsService, @unchecked Sendable {
     /// Records `newID` as an alias of `previousID` via
     /// `MixpanelInstance.createAlias(_:distinctId:usePeople:andIdentify:)`.
     ///
-    /// When `previousID` is `nil`, the device's anonymous distinct ID — the
-    /// one its anonymous events were sent under — is used. The
-    /// alias never changes who is identified locally — identity is
+    /// When `previousID` is `nil` or whitespace-only, the device's anonymous
+    /// distinct ID — the one its anonymous events were sent under — is used.
+    /// The alias never changes who is identified locally — identity is
     /// ``identify(userID:properties:)``'s job — so the common "identify, then
-    /// alias" sign-in sequence keeps attributing events to the user. Empty
-    /// `newID`s are dropped, mirroring the SDK's blank-alias rejection. The
-    /// SDK sends its queue after every alias, and this waits for that.
+    /// alias" sign-in sequence keeps attributing events to the user. Blank or
+    /// whitespace-only `newID`s are dropped, mirroring the SDK's blank-alias
+    /// rejection, and calls made while opted out are ignored. The SDK sends its
+    /// queue after every alias, and this waits for that.
     ///
     /// > Important: Projects on Mixpanel's Simplified ID Merge ignore aliases
     /// > entirely; `identify` alone links the anonymous and known IDs there.
     /// > Only dispatch `.alias` for projects on Original ID Merge.
     public func alias(newID: String, previousID: String?) async {
-        guard !newID.isEmpty else { return }
+        guard let newID = Self.normalizedID(newID) else { return }
         await defaultOptOut?.value
-        let source = previousID ?? anonymousDistinctID()
+        guard !instance.hasOptedOutTracking() else { return }
+        let source = Self.normalizedID(previousID) ?? anonymousDistinctID()
         // The SDK flushes after every alias; waiting for that flush keeps it
         // from overlapping the next one, which would send rows twice.
         await withCheckedContinuation { continuation in
@@ -282,9 +308,9 @@ public struct MixpanelAnalyticsService: AnalyticsService, @unchecked Sendable {
     /// `MixpanelInstance.reset(completion:)`, and returns once that is done.
     /// Init-time super properties are then re-applied.
     ///
-    /// Everything still queued is sent first, and this waits for it: the
-    /// SDK's own `reset()` sends one 50-record batch and deletes the rest.
-    /// Anything the network then fails to take is discarded, as the SDK does.
+    /// Everything still queued is sent first, and this waits for it. Any
+    /// records the network then fails to take are kept queued unless the user
+    /// opts out.
     ///
     /// The SDK's `reset()` also erases the persisted consent choice, which
     /// would put the user back on the default from the next launch. The
@@ -292,30 +318,28 @@ public struct MixpanelAnalyticsService: AnalyticsService, @unchecked Sendable {
     /// one who opted out stays opted out, and one who never chose is left
     /// on the default. No `$opt_in` event is sent.
     ///
-    /// While opted out this only forgets the adapter's record of the user;
-    /// opting out has already cleared the SDK's identity and queue. If
-    /// consent changes through this service while the queue is being sent,
-    /// the latest choice is the one kept.
+    /// While opted out this is a no-op; opting out has already cleared the
+    /// SDK's identity and queue. If consent changes through this service while
+    /// the queue is being sent, the latest choice is the one kept.
     public func reset() async {
-        await defaultOptOut?.value
-        guard !instance.hasOptedOutTracking() else {
-            session.forgetUser()
-            return
-        }
-        // The full flush must finish first: the SDK's `reset()` flushes a
-        // partial batch of its own, which would send the same records twice.
-        await flush()
-        let hadConsentChoice = hasConsentChoice()
-        await resetSDK()
-        // A consent change does not wait for the network, so an opt-out can
-        // finish while the flush above is uploading; the SDK's `reset()`
-        // keeps the in-memory flag, which this writes back.
-        let optedOut = instance.hasOptedOutTracking()
-        if hadConsentChoice || optedOut {
-            persistConsentChoice()
-        }
-        guard !optedOut else { return }
-        registerSuperProperties()
+        await Task {
+            await defaultOptOut?.value
+            guard !instance.hasOptedOutTracking() else { return }
+            // The full flush must finish first: the SDK's `reset()` starts a
+            // partial flush of its own, which would overlap or send records twice.
+            await flush()
+            let hadConsentChoice = hasConsentChoice()
+            await resetSDK()
+            // A consent change does not wait for the network, so an opt-out can
+            // finish while the flush above is uploading; the SDK's `reset()`
+            // keeps the in-memory flag, which this writes back.
+            let optedOut = instance.hasOptedOutTracking()
+            if hadConsentChoice || optedOut {
+                persistConsentChoice()
+            }
+            guard !optedOut else { return }
+            registerSuperProperties()
+        }.value
     }
 
     /// Sends every queued event and People update via
@@ -345,7 +369,6 @@ public struct MixpanelAnalyticsService: AnalyticsService, @unchecked Sendable {
     /// ```swift
     /// AnalyticsPlugin(
     ///     state: \.analytics,
-    ///     action: AppAction.analytics,
     ///     extractAction: { if case .analytics(let a) = $0 { a } else { nil } },
     ///     service: mixpanel,
     ///     onConsentChange: { await mixpanel.setOptedOut($0) }
@@ -364,14 +387,14 @@ public struct MixpanelAnalyticsService: AnalyticsService, @unchecked Sendable {
     /// until ``optInTracking(distinctID:properties:)``. Does nothing if the
     /// user is already opted out. The choice persists across launches.
     ///
-    /// Queued events and People updates are deleted, not sent, and the local
-    /// identity is reset. This does not wait for the network.
+    /// Queued events, People updates, and group updates are purged from
+    /// Mixpanel's SQLite store, not sent, and the local identity is reset. This
+    /// does not wait for the network.
     ///
     /// An upload already in progress is not cancelled. The SDK checks consent
-    /// when a flush starts and before it moves from events to People updates,
-    /// but not between requests. A flush that is already sending events
-    /// therefore still sends every event it had read: for a full flush such
-    /// as ``flush()``, that is the whole event queue, 50 per request.
+    /// before each batch (up to 50 records), so only the batch already in
+    /// flight still finishes uploading; all remaining queued batches and People
+    /// updates are stopped and deleted.
     ///
     /// > Important: This does not delete the user's Mixpanel profile or data.
     /// > The SDK's own opt-out queues a profile deletion but never sends it —
@@ -380,24 +403,29 @@ public struct MixpanelAnalyticsService: AnalyticsService, @unchecked Sendable {
     /// > queue. To erase a user's data, use Mixpanel's GDPR deletion API from
     /// > your server.
     public func optOutTracking() async {
-        await defaultOptOut?.value
-        guard !instance.hasOptedOutTracking() else { return }
-        session.noteConsentChoice()
-        instance.optOutTracking()
-        // Once the flag is set, the SDK has queued its `$delete` and starts no
-        // more uploads, so its `reset()` below cannot send a batch first. A
-        // `flush` completion would not do as the wait: it also waits for any
-        // upload already in flight.
-        await poll(until: { instance.hasOptedOutTracking() }, "an opt-out")
-        // `reset()` deletes every queued row but also the persisted opt-out;
-        // the second opt-out writes it back. Once `reset` completes, the
-        // persisted flag is absent only until that opt-out has run.
-        await withCheckedContinuation { continuation in
-            instance.reset { continuation.resume() }
+        await Task {
+            await defaultOptOut?.value
+            guard !instance.hasOptedOutTracking() else { return }
+            session.noteConsentChoice()
             instance.optOutTracking()
-        }
-        await awaitPersistedOptOut()
-        session.forgetUser()
+            // Once the flag is set, the SDK has queued its `$delete` and starts no
+            // more uploads, so its `reset()` below cannot send a batch first. A
+            // `flush` completion would not do as the wait: it also waits for any
+            // upload already in flight.
+            await poll(until: { instance.hasOptedOutTracking() }, "an opt-out")
+            // `reset()` deletes the persisted opt-out, timed events, and
+            // unidentified People rows; the second `optOutTracking()` writes the
+            // persisted flag back, and `purgePersistedQueues` deletes all remaining
+            // events, identified People rows (including `$delete`), and group rows
+            // that Mixpanel >= 6.8.0's `reset()` keeps in SQLite.
+            await withCheckedContinuation { continuation in
+                instance.reset { continuation.resume() }
+                instance.optOutTracking()
+            }
+            await awaitPersistedOptOut()
+            Self.purgePersistedQueues(instanceName: instance.name)
+            persistConsentChoice()
+        }.value
     }
 
     /// Opts the user back into tracking and returns once the SDK has applied
@@ -405,42 +433,42 @@ public struct MixpanelAnalyticsService: AnalyticsService, @unchecked Sendable {
     ///
     /// The SDK records a `$opt_in` event, carrying `properties` if any (they
     /// are event properties, not profile properties); if `distinctID` is
-    /// non-empty the user is identified first. The SDK queues that event a
+    /// non-blank the user is identified first. The SDK queues that event a
     /// moment after the opt-in takes effect, so a `flush()` issued straight
     /// away may leave it for the next one. Init-time super properties are
     /// re-applied. When the user is already opted in, no `$opt_in` event is
     /// sent and only the `distinctID` identify happens.
     ///
-    /// Anything the SDK kept queued while opted out is discarded first; it
-    /// could only be a stale profile deletion or unattributed leftovers.
+    /// Anything the SDK kept queued in SQLite while opted out is purged first;
+    /// it could only be a stale profile deletion or unattributed leftovers.
     public func optInTracking(
         distinctID: String? = nil,
         properties: [String: AnalyticsValue]? = nil
     ) async {
-        await defaultOptOut?.value
-        let distinctID = distinctID.flatMap { $0.isEmpty ? nil : $0 }
-        guard instance.hasOptedOutTracking() else {
-            if let distinctID {
-                await identify(userID: distinctID, properties: [:])
+        await Task {
+            await defaultOptOut?.value
+            let distinctID = Self.normalizedID(distinctID)
+            guard instance.hasOptedOutTracking() else {
+                if let distinctID {
+                    await identify(userID: distinctID, properties: [:])
+                }
+                return
             }
-            return
-        }
-        // Drop whatever the SDK kept while opted out. An opt-out made through
-        // this adapter leaves nothing, but one the SDK made itself (a default
-        // opt-out on an identified install, or a direct SDK call) leaves an
-        // unattributed `$delete` that the next identify would adopt. Identity
-        // is already anonymous, so this loses no one's data.
-        session.noteConsentChoice()
-        await resetSDK()
-        if let distinctID {
-            _ = session.identify(distinctID)
-        }
-        instance.optInTracking(
-            distinctId: distinctID,
-            properties: Self.nonEmptyProperties(properties)
-        )
-        await poll(until: { !instance.hasOptedOutTracking() }, "an opt-in")
-        registerSuperProperties()
+            // Drop whatever the SDK kept while opted out. An opt-out made through
+            // this adapter leaves nothing, but one the SDK made itself (a default
+            // opt-out on an identified install, or a direct SDK call) leaves an
+            // unattributed `$delete` or prior queued events that opt-in would
+            // otherwise ship or apply to the next user.
+            session.noteConsentChoice()
+            await resetSDK()
+            Self.purgePersistedQueues(instanceName: instance.name)
+            instance.optInTracking(
+                distinctId: distinctID,
+                properties: Self.nonEmptyProperties(properties)
+            )
+            await poll(until: { !instance.hasOptedOutTracking() }, "an opt-in")
+            registerSuperProperties()
+        }.value
     }
 
     /// Whether the user is opted out of tracking. It answers at once, so it
@@ -457,31 +485,61 @@ public struct MixpanelAnalyticsService: AnalyticsService, @unchecked Sendable {
     /// call returns, unless another change has landed after it. Read while
     /// a change is still in progress, it gives the old value or the new one.
     /// ``reset()`` does not change it.
-    ///
-    /// With ``init(instance:)`` it reads only the SDK's flag, which shows
-    /// the user as opted in until the SDK has applied its
-    /// `optOutTrackingByDefault`.
     public var isOptedOut: Bool {
         session.isAwaitingDefaultOptOut || instance.hasOptedOutTracking()
     }
 
     // MARK: - Helpers
 
+    private static let inertFallbackServerURL = "https://127.0.0.1:1"
+
+    private static func normalizedID(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : raw
+    }
+
+    private static func validatedServerURL(_ serverURL: String?) -> String? {
+        guard let serverURL else { return nil }
+        guard isValidServerURL(serverURL) else {
+            assertionFailure(
+                "serverURL must be an absolute https URL without credentials such as https://api-eu.mixpanel.com"
+            )
+            logger.fault(
+                "Rejected invalid Mixpanel serverURL; substituting offline loopback fallback"
+            )
+            return inertFallbackServerURL
+        }
+        return serverURL
+    }
+
+    static func isValidServerURL(_ serverURL: String) -> Bool {
+        guard
+            let components = URLComponents(string: serverURL),
+            components.scheme?.lowercased() == "https",
+            let host = components.host,
+            !host.isEmpty,
+            components.user == nil,
+            components.password == nil
+        else {
+            return false
+        }
+        return true
+    }
+
     private static func nonEmptyProperties(
         _ properties: [String: AnalyticsValue]?
     ) -> Properties? {
         guard let properties, !properties.isEmpty else { return nil }
-        return properties.toMixpanelProperties()
+        let converted = properties.toMixpanelProperties()
+        return converted.isEmpty ? nil : converted
     }
 
-    /// Resets the SDK's identity and deletes its queue, then forgets the user.
-    /// While opted in, the SDK's `reset()` sends one batch before deleting the
-    /// rest.
+    /// Resets the SDK's identity and clears unidentified People rows. While
+    /// opted in, the SDK's `reset()` starts a flush before returning.
     private func resetSDK() async {
         await withCheckedContinuation { continuation in
             instance.reset { continuation.resume() }
         }
-        session.forgetUser()
     }
 
     private func registerSuperProperties() {
@@ -548,15 +606,92 @@ public struct MixpanelAnalyticsService: AnalyticsService, @unchecked Sendable {
 
     /// The device's anonymous distinct ID, as its anonymous events carry it.
     ///
-    /// Read only between calls the plugin serializes: every adapter method
-    /// that changes identity waits for the SDK to finish doing so.
+    /// Reads a consistent `(userId, deviceId)` snapshot under the SDK's lock.
     private func anonymousDistinctID() -> String {
-        guard instance.userId != nil, let anonymousID = instance.anonymousId else {
+        let identity = instance.identity
+        guard identity.userId != nil, let anonymousID = identity.deviceId else {
             return instance.distinctId
         }
         // The SDK stores a fresh device ID bare but, for an identity carried
         // over from before `anonymousId` existed, the prefixed distinct ID.
         return anonymousID.hasPrefix(Self.devicePrefix) ? anonymousID : Self.devicePrefix + anonymousID
+    }
+
+    private static func sanitizedDatabaseToken(_ instanceName: String) -> String {
+        String(instanceName.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+    }
+
+    private static func databaseURL(for instanceName: String) -> URL? {
+        let sanitizedToken = sanitizedDatabaseToken(instanceName)
+        guard !sanitizedToken.isEmpty else { return nil }
+        #if os(iOS)
+        let directory = FileManager.SearchPathDirectory.libraryDirectory
+        #else
+        let directory = FileManager.SearchPathDirectory.cachesDirectory
+        #endif
+        return FileManager.default
+            .urls(for: directory, in: .userDomainMask)
+            .last?
+            .appendingPathComponent("\(sanitizedToken)_MPDB.sqlite")
+    }
+
+    /// Clears persisted event, people, and group rows in Mixpanel's SQLite store.
+    ///
+    /// Starting in `mixpanel-swift` 6.8.0, `MixpanelInstance.reset()` retains
+    /// queued events and identified People/group rows across resets. Purging
+    /// those tables here ensures opted-out queues cannot ship if the user later
+    /// opts back in.
+    private static func purgePersistedQueues(instanceName: String) {
+        let sanitizedToken = sanitizedDatabaseToken(instanceName)
+        guard !sanitizedToken.isEmpty, let dbURL = databaseURL(for: instanceName) else { return }
+        let dbPath = dbURL.path
+        guard FileManager.default.fileExists(atPath: dbPath) else { return }
+
+        #if os(iOS) && !targetEnvironment(macCatalyst) && !targetEnvironment(simulator)
+        let openFlags =
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_FILEPROTECTION_COMPLETEUNTILFIRSTUSERAUTHENTICATION
+        #else
+        let openFlags = SQLITE_OPEN_READWRITE
+        #endif
+
+        var database: OpaquePointer?
+        let openStatus = sqlite3_open_v2(dbPath, &database, openFlags, nil)
+        guard openStatus == SQLITE_OK, let database else {
+            if let database {
+                sqlite3_close(database)
+            }
+            logger.fault("Could not open Mixpanel queue database for purge (status \(openStatus))")
+            return
+        }
+        defer { sqlite3_close(database) }
+
+        sqlite3_busy_timeout(database, 5_000)
+
+        for table in ["events", "people", "groups"] {
+            let sql = "DELETE FROM mixpanel_\(sanitizedToken)_\(table);"
+            var statement: OpaquePointer?
+            let prepareStatus = sqlite3_prepare_v2(database, sql, -1, &statement, nil)
+            guard prepareStatus == SQLITE_OK, let statement else {
+                let errorCode = sqlite3_errcode(database)
+                if prepareStatus == SQLITE_ERROR,
+                    let message = sqlite3_errmsg(database),
+                    String(cString: message).contains("no such table")
+                {
+                    continue
+                }
+                logger.fault(
+                    "Failed preparing Mixpanel purge for \(table, privacy: .public) (status \(prepareStatus), err \(errorCode))"
+                )
+                continue
+            }
+            defer { sqlite3_finalize(statement) }
+            let stepStatus = sqlite3_step(statement)
+            if stepStatus != SQLITE_DONE {
+                logger.fault(
+                    "Failed purging Mixpanel \(table, privacy: .public) queue (status \(stepStatus))"
+                )
+            }
+        }
     }
 
     private static let devicePrefix = "$device:"
@@ -612,25 +747,11 @@ public struct MixpanelAnalyticsService: AnalyticsService, @unchecked Sendable {
 extension MixpanelAnalyticsService {
     /// Adapter-side state shared by every copy of the service.
     final class Session: Sendable {
-        private let identifiedUserID = Mutex<String?>(nil)
         private let consentChoice = Mutex(false)
         private let awaitingDefaultOptOut: Mutex<Bool>
 
         init(awaitingDefaultOptOut: Bool) {
             self.awaitingDefaultOptOut = Mutex(awaitingDefaultOptOut)
-        }
-
-        /// Records `userID` as identified; `true` when that is a change from
-        /// the user identified before (or nobody known).
-        func identify(_ userID: String) -> Bool {
-            identifiedUserID.withLock { current in
-                defer { current = userID }
-                return current != userID
-            }
-        }
-
-        func forgetUser() {
-            identifiedUserID.withLock { $0 = nil }
         }
 
         /// Records that the user has opted in or out; it is never cleared.

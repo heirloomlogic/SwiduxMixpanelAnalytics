@@ -26,11 +26,12 @@ import Testing
 /// - `instanceName: "capture-\(UUID())"` — the SDK persists per-instance event
 ///   queues on disk; a UUID name guarantees a fresh queue and identity each run
 ///   (the same trick `deviceIdProviderSeedsDistinctID` relies on).
-/// - `serverURL: "https://mixpanel-capture.invalid"` — RFC 2606 reserves the
-///   `.invalid` TLD, so if interception ever silently broke, the request would
-///   fail DNS resolution rather than leak to Mixpanel, and the positive-control
-///   assertions below would fail loudly. There is no path to an accidental
-///   green.
+/// - `serverURL: "https://127.0.0.1:1"` — loopback address with reserved port 1
+///   avoids DNS queries (and `SCNetworkReachabilityCreateWithName` stalling
+///   Mixpanel's tracking queue on headless iOS simulators), and if interception
+///   ever silently broke, requests would fail immediately with `ECONNREFUSED`
+///   rather than leak to Mixpanel. Positive-control assertions ensure
+///   captured bytes really pass through the `URLProtocol`.
 /// - `useGzipCompression: false` — the SDK only gzips `/track/` when this is
 ///   `true`, so captured bodies are directly JSON-decodable.
 /// - `flushInterval: 3600` — nothing sends until an explicit `flush()`; the
@@ -46,10 +47,12 @@ struct MixpanelCapturePipelineTests {
     }
 
     /// In-process interceptor for Mixpanel's flush traffic. Registered exactly
-    /// once (`registerOnce`) and records every request whose host matches the
-    /// suite's reserved `.invalid` server URL.
+    /// once (`registerOnce`) and records every request whose host and port
+    /// match ``serverURL``.
     final class MixpanelCaptureURLProtocol: URLProtocol {
-        static let host = "mixpanel-capture.invalid"
+        static let host = "127.0.0.1"
+        static let port = 1
+        static let serverURL = "https://\(host):\(port)"
         private static let captured = Mutex<[CapturedRequest]>([])
         /// Set by ``holdNextRequest(token:)``: the token to wait for and the
         /// semaphore that releases the held request.
@@ -62,7 +65,7 @@ struct MixpanelCapturePipelineTests {
         }()
 
         override class func canInit(with request: URLRequest) -> Bool {
-            request.url?.host == host
+            request.url?.host == host && request.url?.port == port
         }
 
         override class func canonicalRequest(for request: URLRequest) -> URLRequest {
@@ -118,7 +121,7 @@ struct MixpanelCapturePipelineTests {
             var data = Data()
             let size = 4096
             var buffer = [UInt8](repeating: 0, count: size)
-            while stream.hasBytesAvailable {
+            while true {
                 let read = stream.read(&buffer, maxLength: size)
                 if read <= 0 { break }
                 data.append(buffer, count: read)
@@ -199,7 +202,7 @@ struct MixpanelCapturePipelineTests {
             optOutTrackingByDefault: optOutTrackingByDefault,
             deviceIdProvider: deviceIdProvider,
             superProperties: superProperties,
-            serverURL: "https://\(MixpanelCaptureURLProtocol.host)",
+            serverURL: MixpanelCaptureURLProtocol.serverURL,
             useGzipCompression: false,
             excludeProperties: excludeProperties
         )
@@ -524,7 +527,7 @@ struct MixpanelCapturePipelineTests {
                 flushInterval: 3600,
                 instanceName: "capture-\(UUID().uuidString)",
                 trackAutomaticEvents: false,
-                serverURL: "https://\(MixpanelCaptureURLProtocol.host)",
+                serverURL: MixpanelCaptureURLProtocol.serverURL,
                 useGzipCompression: false
             ))
         let service = MixpanelAnalyticsService(instance: instance)
@@ -696,7 +699,6 @@ struct MixpanelCapturePipelineTests {
     ) -> AnalyticsPlugin<PluginState, PluginAction> {
         AnalyticsPlugin(
             state: \.analytics,
-            action: PluginAction.analytics,
             extractAction: { if case .analytics(let a) = $0 { a } else { nil } },
             service: service,
             onConsentChange: { await service.setOptedOut($0) }
@@ -793,11 +795,11 @@ struct MixpanelCapturePipelineTests {
     }
 
     /// Measures the in-flight boundary. Opting out returns while an upload is
-    /// still waiting for the server. The SDK checks consent only as a flush
-    /// starts and between its events and People queues, so the flush already
-    /// sending events finishes every event it had read (all 120 here, in
-    /// three requests), while the People queue it had read is never sent. If
-    /// the SDK changes this, update the in-flight note in the docs.
+    /// still waiting for the server. In `mixpanel-swift` 6.8.0+,
+    /// `flushNextBatch` checks consent before reading each 50-record batch, so
+    /// only the single batch already in flight finishes uploading (`50` total
+    /// records: `1` `$identify` plus `49` `"bulk"` events), while remaining
+    /// event batches and People updates are stopped and purged from SQLite.
     @Test func optOutDoesNotWaitForAnUploadInFlight() async throws {
         let token = UUID().uuidString
         let service = Self.makeService(token: token)
@@ -815,15 +817,17 @@ struct MixpanelCapturePipelineTests {
 
         release.signal()
         await flushing.value
-        #expect(Self.properties(ofEvent: "bulk", token: token).count == 120)
+        #expect(MixpanelCaptureURLProtocol.trackEvents(token: token).count == 50)
+        #expect(Self.properties(ofEvent: "bulk", token: token).count == 49)
         #expect(MixpanelCaptureURLProtocol.engagePayloads(token: token).isEmpty)
 
-        // Nothing is sent a second time once consent returns.
+        // Withdrawn queues were purged from SQLite and stay absent after re-opt-in.
         await service.optInTracking()
         await service.track(AnalyticsEvent("after-consent"))
         await service.flush()
         #expect(!Self.properties(ofEvent: "after-consent", token: token).isEmpty)
-        #expect(Self.properties(ofEvent: "bulk", token: token).count == 120)
+        #expect(Self.properties(ofEvent: "bulk", token: token).count == 49)
+        #expect(MixpanelCaptureURLProtocol.engagePayloads(token: token).isEmpty)
     }
 
     /// Ordinary sign-out still sends what the user recorded before it.
@@ -1039,5 +1043,123 @@ struct MixpanelCapturePipelineTests {
         let engage = MixpanelCaptureURLProtocol.engagePayloads(token: token)
         #expect(engage.compactMap { $0["$set"] }.count == 2)
         #expect(engage.compactMap { $0["$unset"] as? [String] } == [["b"]])
+    }
+
+    // MARK: - Regressions & edge cases
+
+    /// Identifying a new user returns promptly even while an upload is held in
+    /// flight: Mixpanel >= 6.8.0 stamps `$distinct_id` when People records are
+    /// queued, so changing users no longer flushes ahead of `identify`.
+    @Test func identifyDoesNotWaitForAnInFlightUpload() async throws {
+        let token = UUID().uuidString
+        let service = Self.makeService(token: token)
+        await service.identify(userID: "user-1", properties: ["plan": .string("free")])
+        await service.track(AnalyticsEvent("before-switch"))
+
+        let release = MixpanelCaptureURLProtocol.holdNextRequest(token: token)
+        let flushing = Task { await service.flush() }
+        try await Self.waitForRequest(token: token)
+
+        await service.identify(userID: "user-2", properties: ["plan": .string("pro")])
+        #expect(MixpanelCaptureURLProtocol.requestCount(token: token) == 1)
+
+        release.signal()
+        await flushing.value
+        await service.flush()
+
+        let beforeSwitch = try #require(Self.properties(ofEvent: "before-switch", token: token).first)
+        #expect(beforeSwitch["distinct_id"] as? String == "user-1")
+        let engage = MixpanelCaptureURLProtocol.engagePayloads(token: token)
+        #expect(
+            engage.contains {
+                $0["$distinct_id"] as? String == "user-2"
+                    && ($0["$set"] as? [String: Any])?["plan"] as? String == "pro"
+            }
+        )
+    }
+
+    /// Whitespace-only `userID` and `newID` values are dropped, and a
+    /// whitespace-only `previousID` falls back to the anonymous distinct ID.
+    @Test func whitespaceOnlyIdentifiersAreDroppedOrNormalized() async throws {
+        let token = UUID().uuidString
+        let service = Self.makeService(token: token)
+        await service.track(AnalyticsEvent("anon-before"))
+        await service.identify(userID: "   \n ", properties: ["plan": .string("ignored")])
+        await service.alias(newID: " \t ", previousID: nil)
+        await service.alias(newID: "aliased-id", previousID: "   ")
+        await service.flush()
+
+        let anon = try #require(Self.properties(ofEvent: "anon-before", token: token).first)
+        let anonDistinctID = try #require(anon["distinct_id"] as? String)
+        #expect(anonDistinctID.hasPrefix("$device:"))
+        #expect(MixpanelCaptureURLProtocol.engagePayloads(token: token).isEmpty)
+
+        let aliases = Self.properties(ofEvent: "$create_alias", token: token)
+        #expect(aliases.count == 1)
+        let createAlias = try #require(aliases.first)
+        #expect(createAlias["distinct_id"] as? String == anonDistinctID)
+        #expect(createAlias["alias"] as? String == "aliased-id")
+    }
+
+    /// Cancelling a Task running `optOutTracking()` must still finish purging
+    /// the persisted SQLite queue and persist the opt-out choice across relaunch.
+    @Test func cancelledOptOutTaskStillPurgesQueueAndPersistsChoice() async throws {
+        let token = UUID().uuidString
+        let name = "capture-\(UUID().uuidString)"
+        let service = Self.makeService(token: token, instanceName: name)
+        await service.identify(userID: "alice-\(UUID().uuidString)", properties: ["plan": .string("pro")])
+        await service.track(AnalyticsEvent("withdrawn-before-cancel"))
+
+        let task = Task { await service.optOutTracking() }
+        await Task.yield()
+        task.cancel()
+        await task.value
+
+        #expect(service.isOptedOut)
+        #expect(MixpanelAnalyticsService.hasPersistedConsentChoice(instanceName: name))
+
+        Mixpanel.removeInstance(name: name)
+        let relaunched = Self.makeService(token: token, instanceName: name)
+        #expect(relaunched.isOptedOut)
+
+        await relaunched.optInTracking()
+        await relaunched.track(AnalyticsEvent("after-reopt"))
+        await relaunched.flush()
+        #expect(!Self.properties(ofEvent: "after-reopt", token: token).isEmpty)
+        #expect(Self.properties(ofEvent: "withdrawn-before-cancel", token: token).isEmpty)
+        #expect(MixpanelCaptureURLProtocol.engagePayloads(token: token).isEmpty)
+    }
+
+    /// The `init(instance:)` escape hatch honors `getOptions()` for
+    /// `optOutTrackingByDefault` and `superProperties` across opt-in and
+    /// `reset()`.
+    @Test func escapeHatchInstanceHonorsDefaultOptOutAndSuperProperties() async throws {
+        _ = MixpanelCaptureURLProtocol.registerOnce
+        let token = UUID().uuidString
+        let instance = Mixpanel.initialize(
+            options: MixpanelOptions(
+                token: token,
+                flushInterval: 3600,
+                instanceName: "capture-\(UUID().uuidString)",
+                trackAutomaticEvents: false,
+                optOutTrackingByDefault: true,
+                superProperties: ["env": "prod"],
+                serverURL: MixpanelCaptureURLProtocol.serverURL,
+                useGzipCompression: false
+            )
+        )
+        let service = MixpanelAnalyticsService(instance: instance)
+        #expect(service.isOptedOut)
+
+        await service.optInTracking()
+        await service.track(AnalyticsEvent("first"))
+        await service.reset()
+        await service.track(AnalyticsEvent("after-reset"))
+        await service.flush()
+
+        let first = try #require(Self.properties(ofEvent: "first", token: token).first)
+        let afterReset = try #require(Self.properties(ofEvent: "after-reset", token: token).first)
+        #expect(first["env"] as? String == "prod")
+        #expect(afterReset["env"] as? String == "prod")
     }
 }

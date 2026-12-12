@@ -29,7 +29,7 @@ Lint runs automatically on every build once the sentinel is in place. It uses yo
 
 ```sh
 cp .build/checkouts/Persnicket/.swift-format .swift-format
-xcrun swift-format lint --strict --parallel --recursive --configuration .swift-format Sources Tests
+xcrun swift-format lint --strict --parallel --recursive --configuration .swift-format Sources Tests Package.swift
 ```
 
 To reformat in place on demand:
@@ -37,3 +37,24 @@ To reformat in place on demand:
 ```sh
 swift package plugin --allow-writing-to-package-directory format-source-code
 ```
+
+## Building Documentation
+
+Verify DocC compilation with warnings treated as errors before opening a PR (`docs/` is gitignored):
+
+```sh
+swift package --allow-writing-to-directory ./docs \
+  generate-documentation \
+  --target SwiduxMixpanelAnalytics \
+  --warnings-as-errors \
+  --disable-indexing \
+  --transform-for-static-hosting \
+  --hosting-base-path /SwiduxMixpanelAnalytics \
+  --output-path ./docs
+```
+
+## Supported Platforms & Tooling
+
+- Swift 6.2+ / Xcode 26+
+- macOS 15+, iOS 18+, tvOS 18+, watchOS 11+, visionOS 2+, and Mac Catalyst 18+
+- Swidux 3.0+ and Mixpanel Swift SDK 7.2.0+

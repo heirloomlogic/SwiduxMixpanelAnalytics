@@ -54,6 +54,9 @@ jobs:
       - name: Test
         run: swift test
 
+      - name: Test (Release)
+        run: swift test -c release
+
   # 1.1.0 advertised mixpanel-swift `from: "6.4.0"` but couldn't actually
   # compile against 6.4.0 exactly — nothing caught it because CI only ever
   # resolves the newest versions that satisfy `from:`, never the floor it
@@ -104,6 +107,9 @@ jobs:
 
       - name: Test
         run: swift test
+
+      - name: Test (Release)
+        run: swift test -c release
 
   test-ios:
     runs-on: macos-26
@@ -157,6 +163,45 @@ jobs:
 
           xcodebuild test -scheme SwiduxMixpanelAnalytics \
             -destination "platform=iOS Simulator,id=$UDID" \
+            -clonedSourcePackagesDirPath .spm-packages \
+            -skipPackagePluginValidation \
+            -skipMacroValidation
+
+  build-platforms:
+    name: Build (${{ matrix.name }})
+    runs-on: macos-26
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Mac Catalyst
+            destination: platform=macOS,variant=Mac Catalyst
+          - name: tvOS Simulator
+            destination: generic/platform=tvOS Simulator
+          - name: watchOS Simulator
+            destination: generic/platform=watchOS Simulator
+          - name: visionOS Simulator
+            destination: generic/platform=visionOS Simulator
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache SwiftPM (Xcode)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .spm-packages
+          key: swiftpm-platforms-${{ matrix.name }}-${{ hashFiles('Package.swift') }}
+          restore-keys: |
+            swiftpm-platforms-${{ matrix.name }}-
+            swiftpm-ios-
+
+      - name: Build (${{ matrix.name }})
+        run: |
+          xcodebuild build -scheme SwiduxMixpanelAnalytics \
+            -destination '${{ matrix.destination }}' \
             -clonedSourcePackagesDirPath .spm-packages \
             -skipPackagePluginValidation \
             -skipMacroValidation

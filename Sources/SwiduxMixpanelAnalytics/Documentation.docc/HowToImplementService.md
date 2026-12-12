@@ -18,7 +18,7 @@ Defaults match the Mixpanel SDK's `MixpanelOptions`: `flushInterval: 60`, `optOu
 
 > Important: The Mixpanel SDK keys instances by `instanceName` (falling back to `token`). Constructing a second service with the same name returns the *existing* SDK instance, and none of the options passed to `Mixpanel.initialize` take effect. The new service is still a separate adapter: settings the adapter applies itself do reach the shared instance, and the state it keeps is its own, not shared with the first service. For example, it writes `loggingEnabled: true` and `useIPAddressForGeoLocation: false` to the instance. After its `reset()` or opt-in, the instance carries this service's `superProperties`, or none. With `optOutTrackingByDefault: true` and no stored consent choice, it reports `isOptedOut` as `true`, even if the instance is opted in, until a flush it starts on the instance completes, and its consent, `identify`, `alias`, and `reset()` calls wait for that flush. Construct the service once, where the store is configured — not per view, per preview, or per test.
 
-> Important: `serverURL` must be an absolute URL with a scheme and host. Requests to anything else fail, and a string that isn't a URL at all makes every `flush()` wait out the SDK's 120-second request timeout. The adapter asserts on this in Debug builds.
+> Important: `serverURL` must be an absolute `https` URL with a host and no embedded credentials (for example, `https://api-eu.mixpanel.com`). Invalid values fail an assertion in Debug builds and fall back to an inert loopback URL in Release builds.
 
 ## EU / India data residency
 
@@ -45,7 +45,6 @@ let service = MixpanelAnalyticsService(
 
 AnalyticsPlugin(
     state: \.analytics,
-    action: AppAction.analytics,
     extractAction: { if case .analytics(let a) = $0 { a } else { nil } },
     service: service,
     onConsentChange: { await service.setOptedOut($0) }
@@ -62,7 +61,7 @@ initialState.analytics = AnalyticsState(isOptedOut: service.isOptedOut)
 
 Both directions return only once the SDK has applied them, so an `identify` dispatched straight after consent is honored and one dispatched straight after withdrawal is dropped. Mixpanel remembers the choice across launches; `optOutTrackingByDefault` only decides the state before the user has chosen.
 
-Opting out deletes whatever is still queued instead of sending it, then clears the local identity, without waiting for the network. An upload that has already started is not cancelled: the SDK checks consent only when a flush starts and between its event and profile queues, so a flush already sending events finishes sending the events it had read. Signing out with `.analytics(.reset)` is different; it sends the queue first, so events recorded before sign-out keep their user.
+Opting out purges Mixpanel's persisted SQLite event, People, and group queues instead of sending them or leaving them behind on disk, then clears the local identity without waiting for the network. An upload that has already started is not cancelled: the SDK checks consent before loading each 50-record batch, so only the single batch already in flight finishes uploading, while remaining batches and People updates are stopped and purged. Signing out with `.analytics(.reset)` is different; it sends the queue first, so events recorded before sign-out keep their user.
 
 Opting out does **not** delete the user's Mixpanel profile or data. The SDK's own attempt at that is never sent, and the adapter discards it because it would later delete the next user's profile instead. Erase data with Mixpanel's GDPR deletion API from your server.
 
@@ -116,7 +115,7 @@ Projects on Mixpanel's Simplified ID Merge (check your project's Identity Merge 
 
 ## Switching users
 
-When `identify` moves to a different user, the adapter first sends everything queued for the previous user and waits for it — the SDK otherwise sends every queued profile update under whoever is identified at send time. Dispatching `.analytics(.reset)` on sign-out is still the right shape; it also clears super properties set at runtime (the ones passed to the initializer come back automatically).
+Mixpanel's SDK stamps `$distinct_id` on queued People updates when they are enqueued on its serial tracking queue, so changing users with `identify` takes effect without flushing the previous user's queue first. Dispatching `.analytics(.reset)` on sign-out is still the right shape; it sends what was queued before sign-out and clears super properties set at runtime (the ones passed to the initializer come back automatically).
 
 ## Update and remove profile properties
 
