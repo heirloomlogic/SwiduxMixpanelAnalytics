@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Report incorrect behavior in the adapter, mock, or value translation
+about: Report incorrect behavior in the adapter, recorder, or value translation
 title: ""
 labels: bug
 assignees: ""
@@ -27,7 +27,7 @@ Minimal steps or a code snippet. If it involves event/property translation, incl
 - SwiduxMixpanelAnalytics version:
 - Swidux version:
 - Mixpanel Swift SDK version:
-- Platform / OS: <!-- iOS 18 / macOS 15 / … -->
+- Platform / OS: <!-- iOS 18 / macOS 15 / tvOS 18 / watchOS 11 / visionOS 2 / Mac Catalyst 18 -->
 - Xcode / Swift:
 
 ## Additional context

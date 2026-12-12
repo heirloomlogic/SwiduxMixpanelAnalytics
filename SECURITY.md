@@ -6,7 +6,7 @@ Only the latest minor release receives security fixes. Older releases should upg
 
 | Version | Supported |
 | --- | --- |
-| Latest 1.x minor | ✅ |
+| Latest 2.x minor | ✅ |
 | Earlier releases | ❌ |
 
 ## Reporting a vulnerability

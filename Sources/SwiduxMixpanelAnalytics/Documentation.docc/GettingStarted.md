@@ -13,7 +13,7 @@ This guide is the shortest path from a wired Swidux app with `SwiduxAnalytics` r
 **Package.swift:**
 
 ```swift
-.package(url: "https://github.com/HeirloomLogic/SwiduxMixpanelAnalytics", from: "1.0.0"),
+.package(url: "https://github.com/HeirloomLogic/SwiduxMixpanelAnalytics", from: "2.0.0"),
 ```
 
 ```swift
@@ -66,18 +66,13 @@ extension Store where State == AppState, Action == AppAction {
         analyticsService: some AnalyticsService,
         onConsentChange: (@Sendable (Bool) async -> Void)? = nil
     ) -> AppStore {
-        let plugins = PluginHost<AppState, AppAction>()
-
-        plugins.register(
-            AnalyticsPlugin<AppState, AppAction>(
-                state: \.analytics,
-                action: AppAction.analytics,
-                extractAction: { if case .analytics(let a) = $0 { return a }; return nil },
-                service: analyticsService,
-                mapper: analyticsMapper,
-                identity: analyticsIdentity,
-                onConsentChange: onConsentChange
-            )
+        let analyticsPlugin = AnalyticsPlugin<AppState, AppAction>(
+            state: \.analytics,
+            extractAction: { if case .analytics(let a) = $0 { return a }; return nil },
+            service: analyticsService,
+            mapper: analyticsMapper,
+            identity: analyticsIdentity,
+            onConsentChange: onConsentChange
         )
 
         var initialState = AppState()
@@ -86,13 +81,13 @@ extension Store where State == AppState, Action == AppAction {
         return Store(
             initialState: initialState,
             reducer: AppReducer().reduce,
-            plugins: plugins
+            plugins: [analyticsPlugin]
         )
     }
 }
 ```
 
-That's it — the plugin will route mapped events through the service, re-fire `identify` whenever the `(userID, userProperties)` pair derived from state changes, and flush on your call to `store.analyticsPlugin.flush()` from `scenePhase == .background`.
+That's it — the plugin will route mapped events through the service, re-fire `identify` whenever the `(userID, userProperties)` pair derived from state changes, and flush on your call to `await store.flush()` from `scenePhase == .background`.
 
 ## Keep consent in one place
 
@@ -126,5 +121,5 @@ struct ContentView: View {
 ## Next Steps
 
 - <doc:HowToImplementService> — EU residency, opt-out by default, multiple Mixpanel projects, the `MixpanelInstance` escape hatch.
-- <doc:HowToPreviewAndTest> — Drive analytics state from previews and tests using ``MockMixpanelAnalyticsService``.
+- <doc:HowToPreviewAndTest> — Drive analytics state from previews and tests using `RecordingAnalyticsService` or ``RecordingMixpanelAnalyticsService``.
 - <doc:ValueTranslation> — How `AnalyticsValue` cases map onto Mixpanel `Properties`.

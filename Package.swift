@@ -3,18 +3,27 @@
 import Foundation
 import PackageDescription
 
+let librarySwiftSettings: [SwiftSetting] = [
+    .enableUpcomingFeature("ExistentialAny"),
+    .enableUpcomingFeature("InternalImportsByDefault"),
+]
+
 let package = Package(
     name: "SwiduxMixpanelAnalytics",
     platforms: [
         .macOS(.v15),
         .iOS(.v18),
+        .tvOS(.v18),
+        .watchOS(.v11),
+        .visionOS(.v2),
+        .macCatalyst(.v18),
     ],
     products: [
         .library(name: "SwiduxMixpanelAnalytics", targets: ["SwiduxMixpanelAnalytics"])
     ],
     dependencies: [
-        .package(url: "https://github.com/HeirloomLogic/Swidux", from: "1.10.0"),
-        .package(url: "https://github.com/mixpanel/mixpanel-swift", from: "6.7.0"),
+        .package(url: "https://github.com/HeirloomLogic/Swidux", branch: "main"),
+        .package(url: "https://github.com/mixpanel/mixpanel-swift", from: "7.2.0"),
     ],
     targets: [
         .target(
@@ -23,14 +32,25 @@ let package = Package(
                 .product(name: "SwiduxAnalytics", package: "Swidux"),
                 .product(name: "Mixpanel", package: "mixpanel-swift"),
             ],
-            swiftSettings: [.enableUpcomingFeature("InternalImportsByDefault")]
+            swiftSettings: librarySwiftSettings
         ),
         .testTarget(
             name: "SwiduxMixpanelAnalyticsTests",
             dependencies: [
                 "SwiduxMixpanelAnalytics",
+                .product(name: "Swidux", package: "Swidux"),
                 .product(name: "SwiduxAnalytics", package: "Swidux"),
-            ]
+            ],
+            swiftSettings: librarySwiftSettings
+        ),
+        .testTarget(
+            name: "SwiduxMixpanelMainActorConsumerTests",
+            dependencies: [
+                "SwiduxMixpanelAnalytics",
+                .product(name: "Swidux", package: "Swidux"),
+                .product(name: "SwiduxAnalytics", package: "Swidux"),
+            ],
+            swiftSettings: [.defaultIsolation(MainActor.self)]
         ),
     ]
 )
@@ -57,8 +77,14 @@ let devSentinel = packageDir.appendingPathComponent(".dev-tooling").path
 
 if FileManager.default.fileExists(atPath: devSentinel) {
     package.dependencies += [
-        .package(url: "https://github.com/apple/swift-docc-plugin", from: "1.5.0"),
-        .package(url: "https://github.com/HeirloomLogic/Persnicket", from: "2.0.0"),
+        .package(
+            url: "https://github.com/apple/swift-docc-plugin",
+            revision: "647c708be89f834fa6a6d4945442793a77ddf5b6"
+        ),
+        .package(
+            url: "https://github.com/HeirloomLogic/Persnicket",
+            revision: "06bda7e73c3e4d1358f1e612225716bfaf17cca6"
+        ),
     ]
     for target in package.targets where target.type != .plugin && target.type != .binary {
         target.plugins = (target.plugins ?? []) + [.plugin(name: "Persnoop", package: "Persnicket")]
