@@ -450,16 +450,28 @@ struct MixpanelCapturePipelineTests {
     }
 
     /// Builds a first-launch service with `optOutTrackingByDefault`, and stops
-    /// the first `deviceIdProvider` call made off the building thread — the
-    /// SDK's queued opt-out — until ``release()``, or for 5 seconds.
+    /// the first `deviceIdProvider` call made after or off the building call
+    /// — the SDK's queued opt-out — until ``release()``, or for 5 seconds.
     private final class QueuedOptOutHold: Sendable {
-        private let state = Mutex((builder: pthread_t?.none, held: false, timedOut: false))
+        private let state = Mutex(
+            (builder: pthread_t?.none, building: false, held: false, timedOut: false)
+        )
         private let gate = DispatchSemaphore(value: 0)
         private let id = UUID().uuidString
 
-        /// Synchronous, so the whole initializer runs on the recorded thread.
+        /// Synchronous, so the synchronous initializer calls run while
+        /// `building` is `true` on the recorded thread.
         func makeService() -> MixpanelAnalyticsService {
-            state.withLock { $0.builder = pthread_self() }
+            state.withLock {
+                $0.builder = pthread_self()
+                $0.building = true
+            }
+            defer {
+                state.withLock {
+                    $0.building = false
+                    $0.builder = nil
+                }
+            }
             return MixpanelCapturePipelineTests.makeService(
                 token: UUID().uuidString,
                 optOutTrackingByDefault: true,
@@ -469,8 +481,10 @@ struct MixpanelCapturePipelineTests {
 
         private func deviceID() -> String {
             let hold = state.withLock { state in
-                guard let builder = state.builder, pthread_equal(builder, pthread_self()) == 0, !state.held
-                else { return false }
+                let inBuilderInit =
+                    state.building
+                    && (state.builder.map { pthread_equal($0, pthread_self()) != 0 } ?? false)
+                guard !inBuilderInit, !state.held else { return false }
                 state.held = true
                 return true
             }
